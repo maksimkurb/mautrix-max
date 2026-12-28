@@ -1,49 +1,68 @@
+// Package maxgo implements the parts of the MAX messenger WebSocket protocol that the bridge needs.
 package maxgo
 
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
-	"log"
+	"math"
 
+	"github.com/pierrec/lz4/v4"
 	"github.com/vmihailenco/msgpack/v5"
+	"github.com/vmihailenco/msgpack/v5/msgpcode"
 )
 
+const (
+	headerSize   = 10
+	protoVersion = 10
 
+	// Limits for data from the network, so that a malformed packet can't exhaust memory or the stack.
+	maxPayloadSize  = 1<<24 - 1
+	maxDecompressed = 64 << 20
+	maxDepth        = 64
+	// The claimed length of a list isn't trusted: at most this many items are allocated in advance.
+	preallocate = 64
+)
 
+// Command types in the packet header.
+const (
+	CmdRequest  = 0
+	CmdResponse = 1
+	CmdError    = 3
+)
 
 func init() {
-	// MAX encodes IDs and timestamps as MessagePack extension type 1 wrapping an int32/int64.
+	// MAX encodes IDs and timestamps as MessagePack extension type 1 wrapping an integer.
 	msgpack.RegisterExt(1, (*MaxExtValue)(nil))
 }
 
-// MaxExtValue represents a MAX MessagePack extension type 1 integer (IDs and timestamps).
+// MaxExtValue is a MAX MessagePack extension type 1 integer (IDs and timestamps).
 type MaxExtValue struct {
 	Value int64
 }
 
-// NewMaxID wraps an int64 identifier or timestamp as a MaxExtValue.
+// NewMaxID wraps an identifier or timestamp for sending.
 func NewMaxID(id int64) *MaxExtValue {
 	return &MaxExtValue{Value: id}
 }
 
-// MarshalMsgpack encodes Value as MessagePack int32 when it fits in 32 bits, otherwise int64.
+// MarshalMsgpack encodes the value as int32 when it fits, otherwise as int64.
 func (v *MaxExtValue) MarshalMsgpack() ([]byte, error) {
-	if v.Value >= -2147483648 && v.Value <= 2147483647 {
+	if v.Value >= math.MinInt32 && v.Value <= math.MaxInt32 {
 		return msgpack.Marshal(int32(v.Value))
 	}
 	return msgpack.Marshal(v.Value)
 }
 
-// UnmarshalMsgpack decodes a MessagePack-encoded or raw big-endian integer from extension bytes.
+// UnmarshalMsgpack decodes a MessagePack-encoded or raw big-endian integer.
 func (v *MaxExtValue) UnmarshalMsgpack(b []byte) error {
+	v.Value = 0
 	if len(b) == 0 {
-		v.Value = 0
 		return nil
 	}
 	var raw int64
-	dec := msgpack.NewDecoder(bytes.NewReader(b))
-	if err := dec.Decode(&raw); err == nil {
+	if err := msgpack.Unmarshal(b, &raw); err == nil {
 		v.Value = raw
 		return nil
 	}
@@ -56,219 +75,144 @@ func (v *MaxExtValue) UnmarshalMsgpack(b []byte) error {
 		v.Value = int64(int16(binary.BigEndian.Uint16(b)))
 	case 1:
 		v.Value = int64(int8(b[0]))
-	default:
-		v.Value = 0
 	}
 	return nil
 }
 
-// Wire framing constants for the MAX binary protocol.
-const (
-	HeaderSize   = 10
-	ProtoVersion = 10
-)
-
-// Packet represents a decoded MAX binary WebSocket frame.
+// Packet is a decoded WebSocket frame.
 type Packet struct {
-	Version uint8
 	Cmd     uint8
-	Seq     int16
+	Seq     uint16
 	Opcode  int16
-	Flags   uint8
-	Len     uint32
-	Payload interface{}
+	Payload any
 }
 
-// EncodePacket packs a 10-byte MAX header and MessagePack payload into a binary frame.
-func EncodePacket(cmd uint8, seq int16, opcode int16, payload interface{}) ([]byte, error) {
-	var payloadBytes []byte
-	var err error
-
+// EncodePacket packs a header and a MessagePack payload into a binary frame.
+func EncodePacket(cmd uint8, seq uint16, opcode int16, payload any) ([]byte, error) {
+	var body []byte
 	if payload != nil {
-		payloadBytes, err = msgpack.Marshal(payload)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal payload with msgpack: %w", err)
+		var err error
+		if body, err = msgpack.Marshal(payload); err != nil {
+			return nil, fmt.Errorf("failed to marshal payload: %w", err)
 		}
 	}
-
-	payloadLen := uint32(len(payloadBytes))
-	packet := make([]byte, HeaderSize+payloadLen)
-
-	packet[0] = ProtoVersion
-	packet[1] = cmd
-	binary.BigEndian.PutUint16(packet[2:4], uint16(seq))
-	binary.BigEndian.PutUint16(packet[4:6], uint16(opcode))
-	packet[6] = 0 // Outgoing frames are sent uncompressed.
-
-	// 24-bit big-endian payload length.
-	packet[7] = byte((payloadLen >> 16) & 0xFF)
-	packet[8] = byte((payloadLen >> 8) & 0xFF)
-	packet[9] = byte(payloadLen & 0xFF)
-
-	if payloadLen > 0 {
-		copy(packet[HeaderSize:], payloadBytes)
+	if len(body) > maxPayloadSize {
+		return nil, errors.New("payload is too large")
 	}
-
-	return packet, nil
+	packet := make([]byte, headerSize, headerSize+len(body))
+	// The length takes the low 24 bits, the high byte holds the compression flag (0 = not compressed).
+	binary.BigEndian.PutUint32(packet[6:10], uint32(len(body)))
+	packet[0] = protoVersion
+	packet[1] = cmd
+	binary.BigEndian.PutUint16(packet[2:4], seq)
+	binary.BigEndian.PutUint16(packet[4:6], uint16(opcode))
+	return append(packet, body...), nil
 }
 
-// DecodePacket parses a 10-byte MAX header and decodes the optional LZ4/MessagePack payload.
+// DecodePacket parses a frame. The returned errors never contain payload data.
 func DecodePacket(data []byte) (*Packet, error) {
-	if len(data) < HeaderSize {
-		return nil, fmt.Errorf("packet too short: got %d bytes, expected at least %d", len(data), HeaderSize)
+	if len(data) < headerSize {
+		return nil, fmt.Errorf("packet too short: %d bytes", len(data))
 	}
-
-	version := data[0]
-	cmd := data[1]
-	seq := int16(binary.BigEndian.Uint16(data[2:4]))
-	opcode := int16(binary.BigEndian.Uint16(data[4:6]))
-	flags := data[6]
-
-	payloadLen := (uint32(data[7]) << 16) | (uint32(data[8]) << 8) | uint32(data[9])
-
 	pkt := &Packet{
-		Version: version,
-		Cmd:     cmd,
-		Seq:     seq,
-		Opcode:  opcode,
-		Flags:   flags,
-		Len:     payloadLen,
+		Cmd:    data[1],
+		Seq:    binary.BigEndian.Uint16(data[2:4]),
+		Opcode: int16(binary.BigEndian.Uint16(data[4:6])),
 	}
-
-	if payloadLen > 0 && len(data) >= HeaderSize+int(payloadLen) {
-		payloadData := data[HeaderSize : HeaderSize+payloadLen]
-
-		if flags > 0 {
-			decompressedSize := int(payloadLen) * max(int(flags), 4)
-			decompressed, err := DecompressLZ4(payloadData, decompressedSize)
-			if err != nil {
-				return pkt, fmt.Errorf("lz4 decompress error: %w", err)
-			}
-			payloadData = decompressed
-		}
-
-		dec := msgpack.NewDecoder(bytes.NewReader(payloadData))
-		dec.SetCustomStructTag("msgpack")
-		val, err := DecodeAnyMsgpack(dec)
-		if err != nil {
-			log.Printf("[MsgPack Decode Fail] Opcode=%d Cmd=%d Flags=%d payloadLen=%d err=%v rawBytes=%v", pkt.Opcode, pkt.Cmd, flags, len(payloadData), err, payloadData)
-			pkt.Payload = map[string]interface{}{"raw_bytes": payloadData, "error": err.Error()}
-		} else {
-			pkt.Payload = val
+	compressed := data[6] != 0
+	length := int(binary.BigEndian.Uint32(data[6:10]) & maxPayloadSize)
+	body := data[headerSize:]
+	if length == 0 {
+		return pkt, nil
+	} else if len(body) < length {
+		return pkt, fmt.Errorf("packet truncated: %d of %d bytes", len(body), length)
+	}
+	body = body[:length]
+	if compressed {
+		var err error
+		if body, err = decompress(body); err != nil {
+			return pkt, err
 		}
 	}
-
+	reader := bytes.NewReader(body)
+	var err error
+	pkt.Payload, err = decodeAny(msgpack.NewDecoder(reader), len(body), 0)
+	if err != nil {
+		return pkt, fmt.Errorf("failed to decode payload: %w", err)
+	}
 	return pkt, nil
 }
 
-// DecodeAnyMsgpack decodes arbitrary MessagePack values, normalizing map keys (including MaxExtValue) to strings.
-func DecodeAnyMsgpack(dec *msgpack.Decoder) (interface{}, error) {
+// decompress unpacks a raw LZ4 block. MAX doesn't send the original size, so growing buffers are tried.
+func decompress(src []byte) ([]byte, error) {
+	for size := max(len(src)*4, 4096); ; size *= 2 {
+		size = min(size, maxDecompressed)
+		dst := make([]byte, size)
+		if n, err := lz4.UncompressBlock(src, dst); err == nil {
+			return dst[:n], nil
+		} else if size == maxDecompressed || size/256 > len(src) {
+			// LZ4 can't compress better than 255:1, so a bigger buffer won't help.
+			return nil, fmt.Errorf("failed to decompress payload: %w", err)
+		}
+	}
+}
+
+// decodeAny decodes a value and turns all map keys into strings.
+func decodeAny(dec *msgpack.Decoder, limit, depth int) (any, error) {
+	if depth > maxDepth {
+		return nil, errors.New("payload is nested too deeply")
+	}
 	code, err := dec.PeekCode()
 	if err != nil {
 		return nil, err
 	}
-
-	isMap := (code >= 0x80 && code <= 0x8f) || code == 0xde || code == 0xdf
-	if isMap {
-		mapLen, err := dec.DecodeMapLen()
+	switch {
+	case msgpcode.IsFixedMap(code) || code == msgpcode.Map16 || code == msgpcode.Map32:
+		n, err := dec.DecodeMapLen()
 		if err != nil {
 			return nil, err
+		} else if n > limit {
+			return nil, errors.New("map is longer than the payload")
 		}
-		res := make(map[string]interface{}, mapLen)
-		for i := 0; i < mapLen; i++ {
-			k, err := DecodeAnyMsgpack(dec)
+		res := make(map[string]any, min(n, preallocate))
+		for range n {
+			key, err := decodeAny(dec, limit, depth+1)
 			if err != nil {
 				return nil, err
 			}
-			v, err := DecodeAnyMsgpack(dec)
-			if err != nil {
+			if res[keyString(key)], err = decodeAny(dec, limit, depth+1); err != nil {
 				return nil, err
 			}
-			res[convertKeyToString(k)] = v
 		}
 		return res, nil
-	}
-
-	isArray := (code >= 0x90 && code <= 0x9f) || code == 0xdc || code == 0xdd
-	if isArray {
-		arrLen, err := dec.DecodeArrayLen()
+	case msgpcode.IsFixedArray(code) || code == msgpcode.Array16 || code == msgpcode.Array32:
+		n, err := dec.DecodeArrayLen()
 		if err != nil {
 			return nil, err
+		} else if n > limit {
+			return nil, errors.New("array is longer than the payload")
 		}
-		res := make([]interface{}, arrLen)
-		for i := 0; i < arrLen; i++ {
-			v, err := DecodeAnyMsgpack(dec)
+		res := make([]any, 0, min(n, preallocate))
+		for range n {
+			item, err := decodeAny(dec, limit, depth+1)
 			if err != nil {
 				return nil, err
 			}
-			res[i] = v
+			res = append(res, item)
 		}
 		return res, nil
+	default:
+		return dec.DecodeInterface()
 	}
-
-
-	return dec.DecodeInterface()
 }
 
-func convertKeyToString(k interface{}) string {
-	switch v := k.(type) {
+func keyString(key any) string {
+	switch v := key.(type) {
 	case string:
 		return v
 	case *MaxExtValue:
-		if v != nil {
-			return fmt.Sprintf("%d", v.Value)
-		}
-		return ""
-	case int64:
-		return fmt.Sprintf("%d", v)
-	case int:
-		return fmt.Sprintf("%d", v)
-	case uint64:
-		return fmt.Sprintf("%d", v)
+		return fmt.Sprint(v.Value)
 	default:
-		return fmt.Sprintf("%v", v)
-	}
-}
-
-
-// NormalizeMsgpackVal recursively converts map[interface{}]interface{} values into map[string]interface{},
-// formatting MaxExtValue and integer keys as strings.
-func NormalizeMsgpackVal(val interface{}) interface{} {
-	switch v := val.(type) {
-	case map[interface{}]interface{}:
-		m := make(map[string]interface{}, len(v))
-		for k, item := range v {
-			strKey := ""
-			switch keyObj := k.(type) {
-			case string:
-				strKey = keyObj
-			case *MaxExtValue:
-				if keyObj != nil {
-					strKey = fmt.Sprintf("%d", keyObj.Value)
-				}
-			case int64:
-				strKey = fmt.Sprintf("%d", keyObj)
-			case int:
-				strKey = fmt.Sprintf("%d", keyObj)
-			default:
-				strKey = fmt.Sprintf("%v", keyObj)
-			}
-			m[strKey] = NormalizeMsgpackVal(item)
-		}
-		return m
-	case map[string]interface{}:
-		m := make(map[string]interface{}, len(v))
-		for k, item := range v {
-			m[k] = NormalizeMsgpackVal(item)
-		}
-		return m
-	case []interface{}:
-		slice := make([]interface{}, len(v))
-		for i, item := range v {
-			slice[i] = NormalizeMsgpackVal(item)
-		}
-		return slice
-	default:
-		return val
+		return fmt.Sprint(v)
 	}
 }

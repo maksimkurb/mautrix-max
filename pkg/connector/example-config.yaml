@@ -1,0 +1,10 @@
+# Displayname template for MAX users. Available variables:
+#   .Name - the name the user has set in MAX
+#   .ID   - the numeric MAX user ID
+displayname_template: '{{ or .Name (printf "MAX %d" .ID) }} (MAX)'
+# Should rooms be created for all MAX chats by default?
+# If false, chats are only bridged after the user picks them with the `create-portal` or `start-chat` command,
+# and a new dialog doesn't create a room. Every user can change this for themselves with the `sync-chats` command.
+sync_all_chats: false
+# The maximum number of group members to create in a room. Others are added when they send a message.
+max_group_members: 100
