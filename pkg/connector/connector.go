@@ -84,7 +84,7 @@ func (m *Connector) Init(bridge *bridgev2.Bridge) {
 	m.Bridge = bridge
 	m.maxFileSize.Store(defaultMaxFileSize)
 	m.mediaSlots = semaphore.NewWeighted(parallelMedia)
-	bridge.Commands.(*commands.Processor).AddHandlers(cmdListChats, cmdCreatePortal, cmdSyncChats, cmdNoSudo, cmdNoBridge)
+	bridge.Commands.(*commands.Processor).AddHandlers(cmdListChats, cmdCreatePortal, cmdSyncChats)
 }
 
 // Start implements [bridgev2.NetworkConnector].

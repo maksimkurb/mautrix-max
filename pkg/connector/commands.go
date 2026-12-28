@@ -54,24 +54,6 @@ var cmdSyncChats = &commands.FullHandler{
 	RequiresLogin: true,
 }
 
-// Bridge administrators can use these commands of the framework to act as another user or to link another user's
-// chat to their own room. On this bridge an administrator must not be able to read other people's chats.
-var (
-	cmdNoSudo   = disabledCommand("sudo", commands.CommandSudo.Aliases)
-	cmdNoBridge = disabledCommand("bridge", nil)
-)
-
-func disabledCommand(name string, aliases []string) *commands.FullHandler {
-	return &commands.FullHandler{
-		Func: func(ce *commands.Event) {
-			ce.Reply("This command is disabled, because it gives access to other users' chats.")
-		},
-		Name:    name,
-		Aliases: aliases,
-		Help:    commands.HelpMeta{Section: commands.HelpSectionAdmin, Description: "Disabled"},
-	}
-}
-
 // getClient returns the session of the user who has sent the command.
 func getClient(ce *commands.Event) *Client {
 	login := ce.User.GetDefaultLogin()
